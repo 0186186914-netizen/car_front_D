@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>앞차 2초 거리 경고</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin:0; background:#000; color:#fff; font-family: system-ui, sans-serif; overflow:hidden; }
+  #wrap { position:relative; width:100vw; height:100vh; }
+  video, canvas { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; }
+  #hud { position:absolute; top:8px; left:8px; right:8px; display:flex; gap:8px; flex-wrap:wrap; pointer-events:none; }
+  .box { background:rgba(0,0,0,.6); padding:6px 10px; border-radius:8px; font-size:15px; }
+  .big { font-size:28px; font-weight:700; }
+  #warn { position:absolute; inset:0; border:14px solid red; display:none; pointer-events:none; }
+  #warnText { position:absolute; bottom:90px; width:100%; text-align:center; font-size:40px; font-weight:800; color:#ff3030; text-shadow:0 0 8px #000; display:none; }
+  #panel { position:absolute; bottom:0; left:0; right:0; background:rgba(0,0,0,.75); padding:8px; font-size:13px; display:flex; flex-wrap:wrap; gap:10px; align-items:center; }
+  #panel label { display:flex; align-items:center; gap:4px; }
+  #panel input[type=number] { width:60px; }
+  button { font-size:16px; padding:8px 14px; border-radius:8px; border:0; background:#2d7ff9; color:#fff; }
+  #start { position:absolute; top:50%; left:50%; transform:translate(-50%,-50%); font-size:22px; padding:16px 28px; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <video id="video" playsinline muted></video>
+  <canvas id="canvas"></canvas>
+  <div id="warn"></div>
+  <div id="warnText">⚠ 차간거리 확보!</div>
+
+  <div id="hud">
+    <div class="box">속도 <span class="big" id="spd">--</span> km/h <small id="spdSrc"></small></div>
+    <div class="box">앞차 <span class="big" id="dist">--</span> m</div>
+    <div class="box">안전거리(<span id="secLbl">2</span>초) <span class="big" id="safe">--</span> m</div>
+    <div class="box">시간간격 <span class="big" id="gap">--</span> 초</div>
+    <div class="box" id="status">대기 중</div>
+  </div>
+
+  <div id="panel">
+    <label>속도 소스
+      <select id="spdMode">
+        <option value="gps">GPS</option>
+        <option value="manual">수동 입력</option>
+      </select>
+    </label>
+    <label>수동 속도 <input type="number" id="manualSpd" value="100" min="0" max="200"> km/h</label>
+    <label>경고 기준 <input type="number" id="sec" value="2" step="0.5" min="0.5" max="5"> 초</label>
+    <label>가로 화각 <input type="number" id="fov" value="65" min="30" max="120"> °</label>
+    <label>거리 보정 <input type="number" id="calib" value="1.00" step="0.05" min="0.5" max="2"> 배</label>
+    <label><input type="checkbox" id="mute"> 소리 끄기</label>
+  </div>
+
+  <button id="start">▶ 시작 (카메라·GPS 허용)</button>
+</div>
+
+<!-- TensorFlow.js + COCO-SSD 객체 인식 모델 -->
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.20.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
+<script>
+// ---- 차종별 평균 차폭(m) : 거리 계산의 기준 ----
+const VEHICLE_WIDTH = { car: 1.85, truck: 1.80, bus: 2.50, motorcycle: 0.80 };
+const MIN_SPEED_KMH = 20;          // 이 속도 미만이면 경고하지 않음 (정체·신호대기)
+
+const $ = id => document.getElementById(id);
+const video = $('video'), canvas = $('canvas'), ctx = canvas.getContext('2d');
+
+let model = null, audioCtx = null;
+let gpsSpeedKmh = null, lastGpsTime = 0;
+let distEMA = null, lastBeep = 0, lostFrames = 0;
+
+// ---------- 경고음 ----------
+function beep(freq = 1400, ms = 120) {
+  if ($('mute').checked || !audioCtx) return;
+  const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+  o.type = 'square'; o.frequency.value = freq;
+  g.gain.setValueAtTime(0.35, audioCtx.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + ms / 1000);
+  o.connect(g).connect(audioCtx.destination);
+  o.start(); o.stop(audioCtx.currentTime + ms / 1000);
+}
+
+// ---------- 속도 ----------
+function startGPS() {
+  if (!navigator.geolocation) { $('spdSrc').textContent = '(GPS 없음)'; return; }
+  navigator.geolocation.watchPosition(
+    p => {
+      if (p.coords.speed != null && !isNaN(p.coords.speed)) {
+        gpsSpeedKmh = p.coords.speed * 3.6; lastGpsTime = Date.now();
+      }
+    },
+    e => { $('spdSrc').textContent = '(GPS 오류)'; },
+    { enableHighAccuracy: true, maximumAge: 0, timeout: 10000 }
+  );
+}
+function currentSpeed() {
+  if ($('spdMode').value === 'manual') { $('spdSrc').textContent = '(수동)'; return +$('manualSpd').value; }
+  if (gpsSpeedKmh != null && Date.now() - lastGpsTime < 5000) { $('spdSrc').textContent = '(GPS)'; return gpsSpeedKmh; }
+  $('spdSrc').textContent = '(GPS 수신 대기)'; return null;
+}
+
+// ---------- 앞차 선택: 화면 가운데 차로에 있고 가장 가까운(아래쪽) 차량 ----------
+function pickFrontVehicle(preds, W, H) {
+  let best = null;
+  for (const p of preds) {
+    if (!(p.class in VEHICLE_WIDTH) || p.score < 0.45) continue;
+    const [x, y, w, h] = p.bbox;
+    const cx = x + w / 2, bottom = y + h;
+    // 내 차로 영역: 화면 가로 중앙 ±18%, 아래로 갈수록 넓어지는 사다리꼴 근사
+    const spread = 0.12 + 0.25 * (bottom / H);
+    if (Math.abs(cx - W / 2) > W * spread) continue;
+    if (bottom < H * 0.35) continue;          // 너무 위(멀리)는 제외
+    if (!best || bottom > best.bottom) best = { ...p, bottom };
+  }
+  return best;
+}
+
+// ---------- 거리 계산 (핀홀 카메라 모델) ----------
+//  거리 = 초점거리(px) × 실제 차폭(m) / 화면상 차폭(px)
+function estimateDistance(det, W) {
+  const fov = +$('fov').value * Math.PI / 180;
+  const fpx = (W / 2) / Math.tan(fov / 2);
+  const realW = VEHICLE_WIDTH[det.class];
+  return fpx * realW / det.bbox[2] * +$('calib').value;
+}
+
+// ---------- 메인 루프 ----------
+async function loop() {
+  const W = video.videoWidth, H = video.videoHeight;
+  if (W && H) {
+    if (canvas.width !== W) { canvas.width = W; canvas.height = H; }
+    const preds = await model.detect(video, 20, 0.4);
+    ctx.clearRect(0, 0, W, H);
+
+    // 내 차로 영역 가이드
+    ctx.strokeStyle = 'rgba(255,255,0,.35)'; ctx.lineWidth = 2; ctx.setLineDash([10, 10]);
+    ctx.beginPath();
+    ctx.moveTo(W/2 - W*(0.12+0.25*0.35), H*0.35); ctx.lineTo(W/2 - W*0.37, H);
+    ctx.moveTo(W/2 + W*(0.12+0.25*0.35), H*0.35); ctx.lineTo(W/2 + W*0.37, H);
+    ctx.stroke(); ctx.setLineDash([]);
+
+    // 모든 차량 표시
+    for (const p of preds) {
+      if (!(p.class in VEHICLE_WIDTH)) continue;
+      const [x, y, w, h] = p.bbox;
+      ctx.strokeStyle = 'rgba(0,200,255,.6)'; ctx.lineWidth = 2; ctx.strokeRect(x, y, w, h);
+    }
+
+    const front = pickFrontVehicle(preds, W, H);
+    const speed = currentSpeed();
+    const sec = +$('sec').value;
+    $('secLbl').textContent = sec;
+    $('spd').textContent = speed == null ? '--' : speed.toFixed(0);
+
+    let danger = false;
+    if (front) {
+      lostFrames = 0;
+      const d = estimateDistance(front, W);
+      distEMA = distEMA == null ? d : distEMA * 0.6 + d * 0.4;   // 흔들림 완화
+      const [x, y, w, h] = front.bbox;
+
+      if (speed != null) {
+        const safe = speed / 3.6 * sec;
+        const gap = speed > 1 ? distEMA / (speed / 3.6) : Infinity;
+        $('safe').textContent = safe.toFixed(0);
+        $('gap').textContent = isFinite(gap) ? gap.toFixed(1) : '--';
+        danger = speed >= MIN_SPEED_KMH && distEMA < safe;
+      }
+      ctx.strokeStyle = danger ? 'red' : 'lime'; ctx.lineWidth = 5; ctx.strokeRect(x, y, w, h);
+      ctx.fillStyle = danger ? 'red' : 'lime';
+      ctx.font = `bold ${Math.round(W/30)}px sans-serif`;
+      ctx.fillText(`${distEMA.toFixed(1)} m`, x, Math.max(30, y - 10));
+      $('dist').textContent = distEMA.toFixed(1);
+      $('status').textContent = `앞차: ${front.class}`;
+    } else {
+      if (++lostFrames > 10) { distEMA = null; $('dist').textContent = '--'; $('gap').textContent = '--'; }
+      $('status').textContent = '앞차 없음';
+    }
+
+    // 경고: 가까울수록 더 자주, 더 높은 음
+    $('warn').style.display = $('warnText').style.display = danger ? 'block' : 'none';
+    if (danger) {
+      const safe = speed / 3.6 * sec;
+      const ratio = Math.max(0.1, distEMA / safe);          // 1 → 기준선, 0 → 매우 근접
+      const interval = 150 + 750 * ratio;                   // 150~900ms
+      if (performance.now() - lastBeep > interval) {
+        beep(ratio < 0.5 ? 2000 : 1400);
+        lastBeep = performance.now();
+      }
+    }
+  }
+  requestAnimationFrame(loop);
+}
+
+$('start').onclick = async () => {
+  $('start').textContent = '불러오는 중…'; $('start').disabled = true;
+  try {
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    beep(900, 80);
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } },
+      audio: false
+    });
+    video.srcObject = stream; await video.play();
+    startGPS();
+    $('status').textContent = 'AI 모델 로딩…';
+    model = await cocoSsd.load({ base: 'lite_mobilenet_v2' });
+    $('start').style.display = 'none';
+    $('status').textContent = '작동 중';
+    loop();
+  } catch (e) {
+    alert('시작 실패: ' + e.message + '\n(카메라는 https 주소에서만 작동합니다)');
+    $('start').textContent = '▶ 다시 시도'; $('start').disabled = false;
+  }
+};
+</script>
+</body>
+</html>
