@@ -29,6 +29,7 @@
   #more { display: none; width: 100%; gap: 10px; flex-wrap: wrap; }
   #panel.open #more { display: flex; }
   #more small { color: #aaa; width: 100%; }
+  .sensBox select { font-size: 17px; padding: 6px 8px; border-radius: 8px; background: #ffd400; color: #000; font-weight: 700; border: 0; }
 </style>
 </head>
 <body>
@@ -51,6 +52,14 @@
   <div id="panel">
     <button class="btn" id="mCar" aria-pressed="true">🚗 차량</button>
     <button class="btn" id="mWalk" aria-pressed="false">🚶 보행</button>
+    <label class="sensBox">장애물 민감도
+      <select id="sensV">
+        <option value="5">아주 높음</option>
+        <option value="7" selected>높음</option>
+        <option value="10">조금 높음</option>
+        <option value="13">보통</option>
+        <option value="18">낮음</option>
+      </select></label>
     <label><input type="checkbox" id="mute"> 소리 끄기</label>
     <button class="btn" id="toggleMore">설정 ▾</button>
     <div id="more">
@@ -64,7 +73,6 @@
       <label><input type="checkbox" id="vib" checked> 진동</label>
       <label><input type="checkbox" id="grid" checked> 거리선 표시</label>
       <label><input type="checkbox" id="obst" checked> 장애물·벽 표시</label>
-      <label>장애물 민감도 <select id="sens"><option value="8">높음</option><option value="12" selected>보통</option><option value="18">낮음</option></select></label>
       <small>장애물·벽: 가까운 노면과 밝기·색이 다른 곳을 찾아 표시 (기울기 센서 필요) · 화각: 기종 표 + 카메라 줌으로 자동 계산 · 기울기: 휴대폰 센서 · 높이: 차량 크기와 지면 위치를 비교해 자동 학습</small>
     </div>
   </div>
@@ -109,7 +117,7 @@ let autoFov = DEFAULT_FOV, fovName = '기본값';
 let hLearn = [];                          // 높이 학습 값들
 
 // ----- 설정 저장/불러오기 -----
-const KEYS = ['sec', 'spdMode', 'manualSpd', 'fovMode', 'fovManual', 'hMode2', 'hManual', 'sens'];
+const KEYS = ['sec', 'spdMode', 'manualSpd', 'fovMode', 'fovManual', 'hMode2', 'hManual', 'sensV'];
 function setMode(m) {
   mode = m;
   $('mCar').setAttribute('aria-pressed', m === 'car'); $('mWalk').setAttribute('aria-pressed', m === 'walk');
@@ -311,7 +319,8 @@ function scanObstacles(vw, vh, f, boxes) {
   } else refMem = refMem ? { L: refMem.L * 0.8 + best.L * 0.2, R: refMem.R * 0.8 + best.R * 0.2, G: refMem.G * 0.8 + best.G * 0.2, mad: best.mad } : best;
   const refL = refMem.L, refR = refMem.R, refG = refMem.G, mad = refMem.mad;
   if (refL > 95 || refL < 5) return { segs: [], note: '너무 밝거나 어두워 판단 불가' };   // 터널 출입구 역광 등
-  const TH = Math.max(+$('sens').value, 3.5 * mad), TC = 0.035;
+  const sv = +$('sensV').value;
+  const TH = Math.max(sv, 3.0 * mad), TC = Math.max(0.018, 0.035 * sv / 13);
   // 2) 열마다 아래에서 위로 첫 '노면 아닌 곳'
   for (let u = 0; u < SW; u++) {
     let hit = Infinity, hx = 0, run = 0;
@@ -339,9 +348,9 @@ function scanObstacles(vw, vh, f, boxes) {
   // 3) 이웃한 열을 묶어 덩어리로 → 벽(옆쪽, 길게 이어짐) / 장애물(진행 방향)
   const segs = []; let cur = null;
   for (let u = 0; u <= SW; u++) {
-    const ok = u < SW && colCnt[u] >= 3 && isFinite(colZ[u]);
+    const ok = u < SW && colCnt[u] >= (+$('sensV').value <= 5 ? 2 : 3) && isFinite(colZ[u]);
     if (ok && cur && Math.abs(colZ[u] - cur.lastZ) < Math.max(0.8, 0.2 * colZ[u])) { cur.cols.push(u); cur.lastZ = colZ[u]; continue; }
-    if (cur && cur.cols.length >= 3) segs.push(cur);
+    if (cur && cur.cols.length >= (+$('sensV').value <= 7 ? 2 : 3)) segs.push(cur);
     cur = ok ? { cols: [u], lastZ: colZ[u] } : null;
   }
   const out = [];

@@ -1,5 +1,5 @@
 // 오프라인 사용: 앱 파일·라이브러리·AI 모델을 설치할 때 모두 휴대폰에 저장
-const CACHE = 'fwarn-v4';
+const CACHE = 'fwarn-v5';
 const MODEL_URL = 'https://storage.googleapis.com/tfjs-models/savedmodel/ssdlite_mobilenet_v2/model.json';
 const CORE = ['./', 'index.html', 'manifest.json', 'icon-192.png', 'icon-512.png', 'lib/tf.min.js', 'lib/coco-ssd.min.js'];
 
