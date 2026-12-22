@@ -44,6 +44,7 @@
     <div class="b">가장 가까운 물체 <big id="hNear">--</big></div>
     <div class="b">기울기 앞뒤 <b id="hPitch">--</b> · 좌우 <b id="hRoll">--</b></div>
     <div class="b">화각 <b id="hFov">--</b> · 높이 <b id="hH">--</b></div>
+    <div class="b">장애물·벽 <b id="hObs">--</b></div>
     <div class="b" id="hOff">오프라인 확인 중</div>
     <div class="b" id="hStat">대기 중</div>
   </div>
@@ -62,7 +63,9 @@
       <label>직접 높이 <input type="number" id="hManual" value="1.2" step="0.05" min="0.3" max="3"> m</label>
       <label><input type="checkbox" id="vib" checked> 진동</label>
       <label><input type="checkbox" id="grid" checked> 거리선 표시</label>
-      <small>화각: 기종 표 + 카메라 줌으로 자동 계산 · 기울기: 휴대폰 센서 · 높이: 차량 크기와 지면 위치를 비교해 자동 학습</small>
+      <label><input type="checkbox" id="obst" checked> 장애물·벽 표시</label>
+      <label>장애물 민감도 <select id="sens"><option value="8">높음</option><option value="12" selected>보통</option><option value="18">낮음</option></select></label>
+      <small>장애물·벽: 가까운 노면과 밝기·색이 다른 곳을 찾아 표시 (기울기 센서 필요) · 화각: 기종 표 + 카메라 줌으로 자동 계산 · 기울기: 휴대폰 센서 · 높이: 차량 크기와 지면 위치를 비교해 자동 학습</small>
     </div>
   </div>
   <div id="msg"></div>
@@ -106,22 +109,22 @@ let autoFov = DEFAULT_FOV, fovName = '기본값';
 let hLearn = [];                          // 높이 학습 값들
 
 // ----- 설정 저장/불러오기 -----
-const KEYS = ['sec', 'spdMode', 'manualSpd', 'fovMode', 'fovManual', 'hMode2', 'hManual'];
+const KEYS = ['sec', 'spdMode', 'manualSpd', 'fovMode', 'fovManual', 'hMode2', 'hManual', 'sens'];
 function setMode(m) {
   mode = m;
   $('mCar').setAttribute('aria-pressed', m === 'car'); $('mWalk').setAttribute('aria-pressed', m === 'walk');
-  $('hMode').textContent = MODE[m].label; tracks = []; hLearn = [];
+  $('hMode').textContent = MODE[m].label; tracks = []; hLearn = []; if (typeof refMem !== 'undefined') refMem = null;
 }
 try {
   const s = JSON.parse(localStorage.getItem('fwarn2') || '{}');
   KEYS.forEach(k => { if (s[k] != null) $(k).value = s[k]; });
   if (s.mode) setMode(s.mode);
-  ['mute', 'vib', 'grid'].forEach(k => { if (s[k] != null) $(k).checked = s[k]; });
+  ['mute', 'vib', 'grid', 'obst'].forEach(k => { if (s[k] != null) $(k).checked = s[k]; });
 } catch (e) {}
 function save() {
   try {
     const s = { mode }; KEYS.forEach(k => s[k] = $(k).value);
-    ['mute', 'vib', 'grid'].forEach(k => s[k] = $(k).checked);
+    ['mute', 'vib', 'grid', 'obst'].forEach(k => s[k] = $(k).checked);
     localStorage.setItem('fwarn2', JSON.stringify(s));
   } catch (e) {}
 }
@@ -255,6 +258,141 @@ function measure(p, vw, vh, f) {
   return { d, X: g.X * d / g.Z, src: wg > 0.5 ? '지면' : '혼합' };
 }
 
+
+// ================= 장애물·벽 검출 =================
+// 가까운 노면(기준)과 밝기·색이 크게 다른 곳 = 노면이 아닌 것(장애물·벽·턱 등)
+// 화면 열마다 아래(가까운 곳)에서 위로 올라가며 처음 다른 곳을 찾고, 그 지점의 지면 거리를 계산
+const OBP = {
+  car:  { start: 6.0, refN: 8.0, refF: 14.0, max: 40, lat: 9.0, body: [-0.6, 1.3], margin: 0.3, sideWarn: 0.5 },  // 휴대폰은 운전석 → 차체는 왼쪽 0.6 ~ 오른쪽 1.3 m
+  walk: { start: 0.8, refN: 1.2, refF: 2.6,  max: 10, lat: 3.0, body: [-0.35, 0.35], margin: 0.25, sideWarn: 0 },
+};
+const off = document.createElement('canvas'), octx = off.getContext('2d', { willReadFrequently: true });
+let colZ = null, colX = null, colCnt = null, refMem = null;
+function groundFn(vw, vh, f, h) {                 // 한 프레임 동안 쓸 빠른 지면 계산 함수
+  const { R, D, C } = camAxes();
+  const hor = v3 => { const k = dot(v3, up); const w = v3.map((c, i) => c - k * up[i]); const n = Math.hypot(...w) || 1; return w.map(c => c / n); };
+  const fw = hor(C), rg = hor(R);
+  const cu = dot(C, up), ru = dot(R, up), du = dot(D, up);
+  const cf = dot(C, fw), rf = dot(R, fw), df = dot(D, fw), cr = dot(C, rg), rr = dot(R, rg), dr = dot(D, rg);
+  return (u, v) => {
+    const x = (u - vw / 2) / f, y = (v - vh / 2) / f;
+    const k = cu + x * ru + y * du; if (k > -0.015) return null;
+    const t = -h / k; return { Z: t * (cf + x * rf + y * df), X: t * (cr + x * rr + y * dr) };
+  };
+}
+function scanObstacles(vw, vh, f, boxes) {
+  if (!up || !$('obst').checked) return null;
+  const P = OBP[mode], SW = 160, SH = Math.max(40, Math.round(SW * vh / vw)), sx = vw / SW, sy = vh / SH;
+  if (off.width !== SW || off.height !== SH) { off.width = SW; off.height = SH; colZ = new Float32Array(SW).fill(Infinity); colX = new Float32Array(SW); colCnt = new Uint8Array(SW); }
+  octx.drawImage(video, 0, 0, SW, SH);
+  const px = octx.getImageData(0, 0, SW, SH).data, gnd = groundFn(vw, vh, f, camHeight());
+  const cx0 = (P.body[0] + P.body[1]) / 2;
+  const Lof = i => (0.299 * px[i] + 0.587 * px[i + 1] + 0.114 * px[i + 2]) / 2.55;   // 밝기 0~100
+  // 1) 기준 노면: 앞 refN~refF m 에서 가운데·왼쪽·오른쪽 세 곳을 보고,
+  //    지난 프레임의 노면 색과 가장 비슷한 곳을 고름 (장애물이 기준 자리를 가려도 속지 않게)
+  const med = a => { const b = [...a].sort((p, q) => p - q); return b[b.length >> 1]; };
+  const cands = [cx0, cx0 - 1.6, cx0 + 1.6].map(xc => {
+    const Ls = [], Rs = [], Gs = [];
+    for (let v = SH - 1; v >= 0; v--) for (let u = 0; u < SW; u++) {
+      const g = gnd((u + .5) * sx, (v + .5) * sy); if (!g) continue;
+      if (g.Z < P.refN || g.Z > P.refF || Math.abs(g.X - xc) > 0.8) continue;
+      const i = (v * SW + u) * 4, s3 = px[i] + px[i + 1] + px[i + 2] + 1;
+      Ls.push(Lof(i)); Rs.push(px[i] / s3); Gs.push(px[i + 1] / s3);
+    }
+    if (Ls.length < 10) return null;
+    const L = med(Ls); return { L, R: med(Rs), G: med(Gs), mad: med(Ls.map(x => Math.abs(x - L))) * 1.48 };
+  }).filter(Boolean);
+  if (!cands.length) return { segs: [], note: '기준 노면이 화면에 없음' };
+  const score = c => refMem ? Math.abs(c.L - refMem.L) / 10 + Math.hypot(c.R - refMem.R, c.G - refMem.G) / 0.03 + c.mad / 10 : c.mad;
+  const best = cands.reduce((a, b) => score(b) < score(a) ? b : a);
+  if (refMem && score(best) > 3) {                           // 세 곳 모두 평소 노면과 다름 → 기억한 노면 색 사용
+    // (노면 자체가 바뀌는 경우를 위해 아주 천천히만 따라감)
+    refMem = { L: refMem.L * 0.97 + best.L * 0.03, R: refMem.R * 0.97 + best.R * 0.03, G: refMem.G * 0.97 + best.G * 0.03, mad: refMem.mad };
+  } else refMem = refMem ? { L: refMem.L * 0.8 + best.L * 0.2, R: refMem.R * 0.8 + best.R * 0.2, G: refMem.G * 0.8 + best.G * 0.2, mad: best.mad } : best;
+  const refL = refMem.L, refR = refMem.R, refG = refMem.G, mad = refMem.mad;
+  if (refL > 95 || refL < 5) return { segs: [], note: '너무 밝거나 어두워 판단 불가' };   // 터널 출입구 역광 등
+  const TH = Math.max(+$('sens').value, 3.5 * mad), TC = 0.035;
+  // 2) 열마다 아래에서 위로 첫 '노면 아닌 곳'
+  for (let u = 0; u < SW; u++) {
+    let hit = Infinity, hx = 0, run = 0;
+    for (let v = SH - 1; v >= 0; v--) {
+      const g = gnd((u + .5) * sx, (v + .5) * sy); if (!g) break;
+      if (g.Z < P.start) continue; if (g.Z > P.max || Math.abs(g.X) > P.lat) break;
+      const i = (v * SW + u) * 4, l = Lof(i), s3 = px[i] + px[i + 1] + px[i + 2] + 1;
+      const mx = Math.max(px[i], px[i + 1], px[i + 2]), mn = Math.min(px[i], px[i + 1], px[i + 2]), sat = mx ? (mx - mn) / mx : 0;
+      const mark = l > refL + TH && sat < 0.15;                         // 흰색·회색 노면 표시(차선)는 노면으로 봄
+      const cd = Math.hypot(px[i] / s3 - refR, px[i + 1] / s3 - refG);
+      run = (!mark && (Math.abs(l - refL) > TH || cd > TC)) ? run + 1 : 0;
+      if (run >= 2) { hit = g.Z; hx = g.X; break; }
+    }
+    // AI가 이미 찾은 사람·차 상자 안이면 중복이라 뺌
+    if (isFinite(hit)) {
+      const uf = (u + .5) * sx;
+      if (boxes.some(b => uf > b[0] && uf < b[0] + b[2])) {
+        const q = project(hit, hx, vw, vh, f);
+        if (q && boxes.some(b => uf > b[0] && uf < b[0] + b[2] && q[1] > b[1] && q[1] < b[1] + b[3] * 1.15)) hit = Infinity;
+      }
+    }
+    if (isFinite(hit)) { colZ[u] = isFinite(colZ[u]) && Math.abs(colZ[u] - hit) < 0.3 * hit + 1 ? colZ[u] * 0.4 + hit * 0.6 : hit; colX[u] = hx * colZ[u] / hit; colCnt[u] = Math.min(colCnt[u] + 1, 8); }
+    else { colCnt[u] = Math.max(colCnt[u] - 2, 0); if (!colCnt[u]) colZ[u] = Infinity; }
+  }
+  // 3) 이웃한 열을 묶어 덩어리로 → 벽(옆쪽, 길게 이어짐) / 장애물(진행 방향)
+  const segs = []; let cur = null;
+  for (let u = 0; u <= SW; u++) {
+    const ok = u < SW && colCnt[u] >= 3 && isFinite(colZ[u]);
+    if (ok && cur && Math.abs(colZ[u] - cur.lastZ) < Math.max(0.8, 0.2 * colZ[u])) { cur.cols.push(u); cur.lastZ = colZ[u]; continue; }
+    if (cur && cur.cols.length >= 3) segs.push(cur);
+    cur = ok ? { cols: [u], lastZ: colZ[u] } : null;
+  }
+  const out = [];
+  for (const sg of segs) {
+    const Zs = sg.cols.map(u => colZ[u]), Xs = sg.cols.map(u => colX[u]);
+    const Zmin = Math.min(...Zs), Zmax = Math.max(...Zs), Xmin = Math.min(...Xs), Xmax = Math.max(...Xs);
+    const inPath = Xmax > P.body[0] - P.margin && Xmin < P.body[1] + P.margin;
+    const side = !inPath && (Zmax - Zmin > 2 || mode === 'car');
+    const kind = inPath ? 'obstacle' : (side ? 'wall' : 'side');
+    // 몸(차체) 가장자리부터 옆 벽까지 거리
+    const gap = kind === 'wall' ? (Xmax < P.body[0] ? P.body[0] - Xmax : Xmin - P.body[1]) : null;
+    out.push({ kind, cols: sg.cols, Zmin, Zmax, Xmin, Xmax, gap, left: Xmax < P.body[0] });
+  }
+  return { segs: out, refL };
+}
+function drawObstacles(res, vw, vh, f, warnDist, M) {
+  let danger = 0, reason = '', nObs = 0, wl = null, wr = null;
+  if (!res) { $('hObs').textContent = $('obst').checked ? '기울기 센서 필요' : '끔'; return { danger, reason }; }
+  if (res.note) { $('hObs').textContent = res.note; return { danger, reason }; }
+  const P = OBP[mode], sx = vw / off.width;
+  for (const s of res.segs) {
+    const pts = s.cols.map(u => project(colZ[u], colX[u], vw, vh, f)).filter(Boolean);
+    if (pts.length < 2) continue;
+    let col = '#33ccff', lvl = 0, label = '';
+    if (s.kind === 'obstacle') {
+      nObs++;
+      const lim = Math.max(warnDist, M.minDist);
+      if (s.Zmin < lim) { lvl = Math.max(0.3, 1 - s.Zmin / lim); }
+      col = lvl ? '#ff3030' : '#ffd400'; label = `장애물 ${s.Zmin.toFixed(1)}m`;
+      if (lvl > danger) { danger = lvl; reason = `장애물 ${s.Zmin.toFixed(1)} m`; }
+    } else if (s.kind === 'wall') {
+      col = '#ff9a1f'; label = `벽 ${s.left ? '←' : '→'}${Math.max(0, s.gap).toFixed(1)}m`;
+      if (s.left) wl = wl == null ? s.gap : Math.min(wl, s.gap); else wr = wr == null ? s.gap : Math.min(wr, s.gap);
+      if (P.sideWarn && s.Zmin < 15 && s.gap < P.sideWarn) { lvl = Math.max(0.3, 1 - s.gap / P.sideWarn); col = '#ff3030'; if (lvl > danger) { danger = lvl; reason = `${s.left ? '왼쪽' : '오른쪽'} 벽 ${s.gap.toFixed(1)} m`; } }
+    } else { label = `옆 장애물 ${s.Zmin.toFixed(1)}m`; }
+    // 바닥 경계선 + 세운 테두리(높이는 모르므로 0.8 m로 표시)
+    ctx.lineWidth = Math.max(4, vw / 220); ctx.strokeStyle = col; ctx.beginPath(); pts.forEach((q, i) => i ? ctx.lineTo(...q) : ctx.moveTo(...q)); ctx.stroke();
+    const tops = s.cols.map(u => { const q = project(colZ[u], colX[u], vw, vh, f); if (!q) return null; const hgt = 0.8 / Math.max(colZ[u], 0.5) * f; return [q[0], q[1] - hgt]; }).filter(Boolean);
+    ctx.globalAlpha = 0.22; ctx.fillStyle = col; ctx.beginPath();
+    pts.forEach((q, i) => i ? ctx.lineTo(...q) : ctx.moveTo(...q)); [...tops].reverse().forEach(q => ctx.lineTo(...q)); ctx.closePath(); ctx.fill(); ctx.globalAlpha = 1;
+    if (label) {
+      const q = pts[pts.length >> 1]; ctx.font = `bold ${Math.round(vw / 40)}px system-ui`;
+      const tw = ctx.measureText(label).width, th = vw / 36;
+      ctx.fillStyle = 'rgba(0,0,0,.65)'; ctx.fillRect(q[0] - tw / 2 - 5, q[1] - th * 2.2, tw + 10, th + 6);
+      ctx.fillStyle = col; ctx.fillText(label, q[0] - tw / 2, q[1] - th * 1.2);
+    }
+  }
+  $('hObs').textContent = `앞 ${nObs}개 · 벽 왼쪽 ${wl == null ? '-' : wl.toFixed(1) + 'm'} / 오른쪽 ${wr == null ? '-' : wr.toFixed(1) + 'm'}`;
+  return { danger, reason };
+}
+
 // ================= 추적 =================
 function iou(a, b) {
   const x1 = Math.max(a[0], b[0]), y1 = Math.max(a[1], b[1]);
@@ -355,6 +493,9 @@ async function loop() {
       ctx.fillStyle = 'rgba(0,0,0,.65)'; ctx.fillRect(x, Math.max(0, y - th - 4), tw + 10, th + 4);
       ctx.fillStyle = col; ctx.fillText(label, x + 5, Math.max(th - 2, y - 8));
     }
+    // 장애물·벽 (AI가 찾은 사람·차는 빼고)
+    const ob = drawObstacles(scanObstacles(vw, vh, f, tracks.filter(t => !t.miss).map(t => t.bbox)), vw, vh, f, warnDist, M);
+    if (ob.danger > danger) { danger = ob.danger; reason = ob.reason; }
     $('hNear').textContent = nearest ? `${nearest.dist.toFixed(1)}m (${nearest.src})` : '--';
     $('hStat').textContent = danger > 0 ? `⚠ ${reason}` : (up ? '작동 중' : '작동 중 · 기울기 센서 대기');
 
