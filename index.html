@@ -29,6 +29,10 @@
   #more { display: none; width: 100%; gap: 10px; flex-wrap: wrap; }
   #panel.open #more { display: flex; }
   #more small { color: #aaa; width: 100%; }
+  #v3d { position: absolute; display: none; background: #ddd; border-radius: 10px; box-shadow: 0 2px 12px rgba(0,0,0,.6); pointer-events: none; }
+  #v3d.small { display: block; inset: auto; right: 8px; bottom: 140px; width: 52vw; height: 39vw; max-width: 520px; max-height: 390px; }
+  #v3d.big { display: block; left: 0; top: 0; width: 100%; height: 100%; border-radius: 0; object-fit: fill; }
+  body.landscape #v3d.small { width: 38vw; height: 28vw; bottom: 70px; }
   .sensBox select { font-size: 17px; padding: 6px 8px; border-radius: 8px; background: #ffd400; color: #000; font-weight: 700; border: 0; }
 </style>
 </head>
@@ -36,6 +40,7 @@
 <div id="wrap">
   <video id="video" playsinline muted></video>
   <canvas id="cv"></canvas>
+  <canvas id="v3d"></canvas>
   <div id="warn"></div>
   <div id="warnText">⚠ 앞 거리 주의</div>
   <div id="hud">
@@ -60,6 +65,7 @@
         <option value="13">보통</option>
         <option value="18">낮음</option>
       </select></label>
+    <button class="btn" id="b3d" aria-pressed="false">🧊 3D 끔</button>
     <label><input type="checkbox" id="mute"> 소리 끄기</label>
     <button class="btn" id="toggleMore">설정 ▾</button>
     <div id="more">
@@ -82,6 +88,7 @@
 
 <script src="lib/tf.min.js"></script>
 <script src="lib/coco-ssd.min.js"></script>
+<script src="view3d.js"></script>
 <script>
 {
 // ================= 설정값 =================
@@ -115,6 +122,12 @@ let tracks = [], nextId = 1;
 let up = null, sensorOK = false;          // 휴대폰 좌표계에서 '위쪽' 방향 (센서)
 let autoFov = DEFAULT_FOV, fovName = '기본값';
 let hLearn = [];                          // 높이 학습 값들
+let view3 = 'off';                        // 3D 보기: off / small / big
+const V3L = { off: '🧊 3D 끔', small: '🧊 3D 작게', big: '🧊 3D 크게' };
+function set3d(m) {
+  view3 = m; const c = $('v3d'); c.className = m === 'off' ? '' : m;
+  $('b3d').textContent = V3L[m]; $('b3d').setAttribute('aria-pressed', m !== 'off');
+}
 
 // ----- 설정 저장/불러오기 -----
 const KEYS = ['sec', 'spdMode', 'manualSpd', 'fovMode', 'fovManual', 'hMode2', 'hManual', 'sensV'];
@@ -127,11 +140,12 @@ try {
   const s = JSON.parse(localStorage.getItem('fwarn2') || '{}');
   KEYS.forEach(k => { if (s[k] != null) $(k).value = s[k]; });
   if (s.mode) setMode(s.mode);
+  if (s.view3) set3d(s.view3);
   ['mute', 'vib', 'grid', 'obst'].forEach(k => { if (s[k] != null) $(k).checked = s[k]; });
 } catch (e) {}
 function save() {
   try {
-    const s = { mode }; KEYS.forEach(k => s[k] = $(k).value);
+    const s = { mode, view3 }; KEYS.forEach(k => s[k] = $(k).value);
     ['mute', 'vib', 'grid', 'obst'].forEach(k => s[k] = $(k).checked);
     localStorage.setItem('fwarn2', JSON.stringify(s));
   } catch (e) {}
@@ -140,6 +154,9 @@ document.querySelectorAll('#panel input, #panel select').forEach(e => e.addEvent
 $('toggleMore').onclick = () => $('panel').classList.toggle('open');
 $('mCar').onclick = () => { setMode('car'); save(); };
 $('mWalk').onclick = () => { setMode('walk'); save(); };
+$('b3d').onclick = () => { set3d({ off: 'small', small: 'big', big: 'off' }[view3]); save(); };
+addEventListener('resize', () => document.body.classList.toggle('landscape', innerWidth > innerHeight));
+document.body.classList.toggle('landscape', innerWidth > innerHeight);
 
 // ----- 경고음 / 진동 -----
 function beep(freq, ms) {
@@ -286,6 +303,18 @@ function groundFn(vw, vh, f, h) {                 // 한 프레임 동안 쓸 �
     const x = (u - vw / 2) / f, y = (v - vh / 2) / f;
     const k = cu + x * ru + y * du; if (k > -0.015) return null;
     const t = -h / k; return { Z: t * (cf + x * rf + y * df), X: t * (cr + x * rr + y * dr) };
+  };
+}
+// 화면 점(u,v) 방향의 올려본 각(el)과 좌우 각(az) - 3D 보기의 하늘 경계선에 사용
+function rayFn(vw, vh, f) {
+  if (!up) return null;
+  const { R, D, C } = camAxes();
+  const hor = v3 => { const k = dot(v3, up); const w = v3.map((c, i) => c - k * up[i]); const n = Math.hypot(...w) || 1; return w.map(c => c / n); };
+  const fw = hor(C), rg = hor(R);
+  return (u, v) => {
+    const x = (u - vw / 2) / f, y = (v - vh / 2) / f;
+    const r = [0, 1, 2].map(i => C[i] + x * R[i] + y * D[i]), n = Math.hypot(...r);
+    return { el: Math.asin(dot(r, up) / n), az: Math.atan2(dot(r, rg), dot(r, fw)) };
   };
 }
 function scanObstacles(vw, vh, f, boxes) {
@@ -481,6 +510,7 @@ async function loop() {
     drawGrid(vw, vh, f);
 
     let danger = 0, nearest = null, reason = '';
+    const objs3 = [];
     for (const t of tracks) {
       if (t.miss) continue;
       const [x, y, w, h] = t.bbox;
@@ -493,6 +523,7 @@ async function loop() {
       if (ahead && t.cls === 'person' && vKmh < M.slowKmh && t.dist < M.minDist) { const l = Math.max(0.3, 1 - t.dist / M.minDist); if (l > lvl) { lvl = l; why = '가까운 사람'; } }
       if (lvl > danger) { danger = lvl; reason = `${SIZE[t.cls].name} ${why}`; }
       if (ahead && (!nearest || t.dist < nearest.dist)) nearest = t;
+      objs3.push({ cls: t.cls, dist: t.dist, X: t.X != null ? t.X : t.dist * (x + w / 2 - vw / 2) / f, lvl, ahead });
 
       const col = lvl > 0 ? '#ff3030' : (ahead ? '#ffd400' : '#33ccff');
       ctx.strokeStyle = col; ctx.lineWidth = Math.max(3, vw / 300); ctx.strokeRect(x, y, w, h);
@@ -503,8 +534,23 @@ async function loop() {
       ctx.fillStyle = col; ctx.fillText(label, x + 5, Math.max(th - 2, y - 8));
     }
     // 장애물·벽 (AI가 찾은 사람·차는 빼고)
-    const ob = drawObstacles(scanObstacles(vw, vh, f, tracks.filter(t => !t.miss).map(t => t.bbox)), vw, vh, f, warnDist, M);
+    const obRes = scanObstacles(vw, vh, f, tracks.filter(t => !t.miss).map(t => t.bbox));
+    const ob = drawObstacles(obRes, vw, vh, f, warnDist, M);
     if (ob.danger > danger) { danger = ob.danger; reason = ob.reason; }
+    if (view3 !== 'off' && window.View3D) {
+      const c3 = $('v3d'), dpr = Math.min(2, devicePixelRatio || 1);
+      const W3 = Math.round(c3.clientWidth * dpr), H3 = Math.round(c3.clientHeight * dpr);
+      if (W3 && H3) {
+        if (c3.width !== W3 || c3.height !== H3) { c3.width = W3; c3.height = H3; }
+        const lim = Math.max(warnDist, M.minDist);
+        const segs3 = (obRes && obRes.segs) ? obRes.segs.map(s => ({ kind: s.kind, Zmin: s.Zmin, lvl: s.kind === 'obstacle' && s.Zmin < lim ? 1 : 0,
+          pts: s.cols.filter(u => isFinite(colZ[u])).map(u => [colX[u], colZ[u]]) })) : [];
+        try {
+          View3D.render(c3, { mode, video, vw, vh, h: camHeight(), half: M.half, warnDist, minDist: M.minDist, vMe,
+            objs: objs3, segs: segs3, SIZE, ray: rayFn(vw, vh, f) });
+        } catch (e) { console.warn('3D', e); }
+      }
+    }
     $('hNear').textContent = nearest ? `${nearest.dist.toFixed(1)}m (${nearest.src})` : '--';
     $('hStat').textContent = danger > 0 ? `⚠ ${reason}` : (up ? '작동 중' : '작동 중 · 기울기 센서 대기');
 
@@ -523,7 +569,7 @@ async function loop() {
 async function checkOffline() {
   try {
     if (!('caches' in window)) { $('hOff').textContent = '오프라인 불가(저장소 없음)'; return; }
-    const need = ['index.html', 'lib/tf.min.js', 'lib/coco-ssd.min.js', MODEL_URL];
+    const need = ['index.html', 'lib/tf.min.js', 'lib/coco-ssd.min.js', 'view3d.js', MODEL_URL];
     const mj = await caches.match(MODEL_URL);
     if (mj) { const j = await mj.clone().json(); const base = MODEL_URL.replace(/[^/]*$/, ''); j.weightsManifest.forEach(g => g.paths.forEach(p => need.push(base + p))); }
     const miss = (await Promise.all(need.map(u => caches.match(u)))).filter(r => !r).length;
