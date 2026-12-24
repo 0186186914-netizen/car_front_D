@@ -1,154 +1,383 @@
 <!DOCTYPE html>
 <html lang="ko">
 <head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#000000">
-<title>앞 거리 경고 (정밀)</title>
-<link rel="manifest" href="manifest.json">
-<link rel="icon" href="icon-192.png">
-<style>
-  * { box-sizing: border-box; }
-  html, body { margin: 0; height: 100%; background: #000; color: #fff; font-family: system-ui, sans-serif; overflow: hidden; }
-  #wrap { position: fixed; inset: 0; }
-  #video, #ov, #gl { position: absolute; }
-  #video { inset: 0; width: 100%; height: 100%; object-fit: contain; }
-  #gl { display: none; pointer-events: none; }
-  #gl.small { display: block; right: 8px; bottom: 70px; width: 46vw; height: 26vw; border-radius: 10px; box-shadow: 0 2px 12px rgba(0,0,0,.6); }
-  #gl.big { display: block; left: 0; top: 0; width: 100%; height: 100%; }
-  #gl.overlay { display: block; }
-  #ov { pointer-events: none; }
-  #bar { position: absolute; left: 8px; bottom: max(8px, env(safe-area-inset-bottom)); display: flex; gap: 8px; }
-  .ib { width: 52px; height: 52px; border-radius: 26px; border: 0; background: rgba(0,0,0,.55); color: #fff; font-size: 24px; }
-  .ib[aria-pressed=true] { background: rgba(45,127,249,.85); }
-  #set { position: absolute; left: 8px; right: 8px; bottom: 70px; max-height: 70%; overflow: auto; background: rgba(0,0,0,.85); border-radius: 12px; padding: 12px; display: none; font-size: 15px; }
-  #set.open { display: block; }
-  #set label { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 8px 0; }
-  #set input[type=number], #set select { font-size: 16px; padding: 4px; width: 110px; }
-  #set small { color: #aaa; display: block; margin-top: 6px; line-height: 1.4; }
-  #start { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); font-size: 22px; padding: 18px 28px; border-radius: 12px; border: 0; background: #2d7ff9; color: #fff; }
-  #msg { position: absolute; top: 38%; left: 0; right: 0; text-align: center; font-size: 16px; color: #ccc; padding: 0 20px; }
-</style>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>도보·차량 겸용 위험 방지 카메라</title>
+  <!-- TensorFlow.js 및 경량 객체 감지 모델 (COCO-SSD) -->
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.17.0/dist/tf.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: #000;
+      color: #fff;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      overflow: hidden;
+      height: 100vh;
+      width: 100vw;
+      display: flex;
+      flex-direction: column;
+    }
+    #viewer {
+      position: relative;
+      flex: 1;
+      width: 100%;
+      overflow: hidden;
+      background: #111;
+    }
+    video, canvas {
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+    }
+    #statusBar {
+      position: absolute;
+      top: 10px;
+      left: 10px;
+      right: 10px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      background: rgba(0, 0, 0, 0.65);
+      padding: 8px 12px;
+      border-radius: 10px;
+      font-size: 13px;
+      z-index: 10;
+    }
+    #alertBanner {
+      position: absolute;
+      top: 60px;
+      left: 50%;
+      transform: translateX(-50%);
+      padding: 10px 22px;
+      border-radius: 999px;
+      font-weight: 700;
+      font-size: 16px;
+      display: none;
+      z-index: 10;
+      box-shadow: 0 4px 12px rgba(0,0,0,0.4);
+    }
+    .alert-danger { background: #dc2626; color: #fff; }
+    .alert-warning { background: #d97706; color: #fff; }
+    #controls {
+      background: #111827;
+      padding: 12px 10px 18px;
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      justify-content: center;
+      border-top: 1px solid #374151;
+      z-index: 20;
+    }
+    button {
+      flex: 1 1 28%;
+      min-width: 90px;
+      padding: 12px 8px;
+      border: none;
+      border-radius: 10px;
+      font-size: 14px;
+      font-weight: 600;
+      color: #fff;
+      background: #374151;
+      cursor: pointer;
+    }
+    button.active { background: #2563eb; }
+    button.start { background: #16a34a; }
+    button.stop { background: #dc2626; }
+    button.tts-on { background: #7c3aed; }
+  </style>
 </head>
 <body>
-<div id="wrap">
-  <video id="video" playsinline muted></video>
-  <canvas id="ov"></canvas>
-  <canvas id="gl"></canvas>
-  <div id="bar">
-    <button class="ib" id="bMode" aria-label="차량·보행 바꾸기">🚗</button>
-    <button class="ib" id="b3d" aria-label="3D 보기 바꾸기" aria-pressed="false">🧊</button>
-    <button class="ib" id="bSet" aria-label="설정">⚙</button>
+  <div id="viewer">
+    <video id="video" playsinline muted autoplay></video>
+    <canvas id="canvas"></canvas>
+
+    <div id="statusBar">
+      <span id="modeLabel">모드: 도보</span>
+      <span id="fpsLabel">대기 중</span>
+      <span id="tiltLabel">기울기: --°</span>
+    </div>
+
+    <div id="alertBanner">전방 위험!</div>
   </div>
-  <div id="set">
-    <label>경고 시간(초) <input type="number" id="sec" value="1.2" step="0.1" min="0.5" max="5"></label>
-    <label>속도 <select id="spdMode"><option value="gps">GPS</option><option value="manual">직접 입력</option></select></label>
-    <label>직접 입력 속도(km/h) <input type="number" id="manualSpd" value="0" min="0" max="200"></label>
-    <label>화각 <select id="fovMode"><option value="auto">자동</option><option value="manual">직접</option></select></label>
-    <label>직접 화각(긴 변, °) <input type="number" id="fovManual" value="67.3" step="0.1" min="30" max="120"></label>
-    <label>카메라 높이(m) <input type="number" id="camH" value="1.2" step="0.05" min="0.3" max="3"></label>
-    <label>검출 민감도 <select id="sens"><option value="0.7">높음</option><option value="1" selected>보통</option><option value="1.4">낮음</option></select></label>
-    <label>소리 끄기 <input type="checkbox" id="mute"></label>
-    <label>진동 <input type="checkbox" id="vib" checked></label>
-    <label>카메라 위 상자·경고선 <input type="checkbox" id="boxes" checked></label>
-    <small id="diag">대기 중</small>
-    <small>AI 없이 밝기·바닥 거리로 찾고, 도로와 같은 면(그림자·보수 자국·노면 표시)은 뺍니다. 서 있는 물체가 내 차로에서 (속도 × 경고 시간) 안에 들어오면 경보음만 울립니다. 화면에 글자는 나오지 않습니다.</small>
+
+  <div id="controls">
+    <button id="btnStart" class="start">카메라 시작</button>
+    <button id="btnWalk" class="active">도보 모드</button>
+    <button id="btnDrive">차량 모드</button>
+    <button id="btnTts">음성 알림: 끔</button>
+    <button id="btnSensor">수평 센서 연결</button>
   </div>
-  <div id="msg"></div>
-  <button id="start">▶ 시작 (카메라·위치·센서 허용)</button>
-</div>
-<script src="engine.js"></script>
-<script type="module">
-import { View3D } from './view3d_gl.js';
-const $ = id => document.getElementById(id);
-const video = $('video'), ov = $('ov'), octx = ov.getContext('2d'), gl = $('gl');
-let mode = 'car', view3 = 'off', audioCtx = null, track = null, gpsKmh = null, gpsT = 0, lastBeep = 0, lastVib = 0, up = null, sensorOK = false;
-const FOV_TABLE = [[/SM-A17/i, 67.3], [/SM-A16/i, 67.3], [/SM-A2[56]/i, 68.0], [/SM-A3[56]/i, 68.0], [/SM-A5[56]/i, 68.0], [/SM-S9[0-3]/i, 70.0], [/SM-F9/i, 70.0], [/Pixel/i, 69.0], [/iPhone/i, 69.4]];
-let autoFov = 67.0;
-const KEYS = ['sec', 'spdMode', 'manualSpd', 'fovMode', 'fovManual', 'camH', 'sens'], CHK = ['mute', 'vib', 'boxes'];
-try { const s = JSON.parse(localStorage.getItem('fwarn3') || '{}'); KEYS.forEach(k => s[k] != null && ($(k).value = s[k])); CHK.forEach(k => s[k] != null && ($(k).checked = s[k])); if (s.mode) mode = s.mode; if (s.view3) view3 = s.view3; } catch (e) {}
-const save = () => { try { const s = { mode, view3 }; KEYS.forEach(k => s[k] = $(k).value); CHK.forEach(k => s[k] = $(k).checked); localStorage.setItem('fwarn3', JSON.stringify(s)); } catch (e) {} };
-document.querySelectorAll('#set input, #set select').forEach(e => e.addEventListener('change', save));
-const V3 = ['off', 'overlay', 'small', 'big'], V3I = { off: '🧊', overlay: '◫', small: '▣', big: '⬛' };
-const setUI = () => { $('bMode').textContent = mode === 'car' ? '🚗' : '🚶'; $('b3d').textContent = V3I[view3]; $('b3d').setAttribute('aria-pressed', view3 !== 'off'); gl.className = view3 === 'off' ? '' : view3; layout(); };
-$('bMode').onclick = () => { mode = mode === 'car' ? 'walk' : 'car'; engine.reset(); setUI(); save(); };
-$('b3d').onclick = () => { view3 = V3[(V3.indexOf(view3) + 1) % V3.length]; setUI(); save(); };
-$('bSet').onclick = () => $('set').classList.toggle('open');
-// ---- 소리·진동 ----
-function beep(fq, ms) { if ($('mute').checked || !audioCtx) return; const o = audioCtx.createOscillator(), g = audioCtx.createGain(); o.type = 'square'; o.frequency.value = fq; g.gain.setValueAtTime(0.4, audioCtx.currentTime); g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + ms / 1000); o.connect(g).connect(audioCtx.destination); o.start(); o.stop(audioCtx.currentTime + ms / 1000); window.__beeps = (window.__beeps || 0) + 1; }
-function vibrate(ms) { if (!$('vib').checked || !navigator.vibrate) return; if (performance.now() - lastVib > 600) { navigator.vibrate(ms); lastVib = performance.now(); } }
-// ---- 속도 ----
-function startGPS() { navigator.geolocation?.watchPosition(p => { if (p.coords.speed != null && !isNaN(p.coords.speed)) { gpsKmh = p.coords.speed * 3.6; gpsT = Date.now(); } }, () => {}, { enableHighAccuracy: true, maximumAge: 0, timeout: 10000 }); }
-const mySpeed = () => $('spdMode').value === 'manual' ? +$('manualSpd').value : (gpsKmh != null && Date.now() - gpsT < 5000 ? gpsKmh : 0);
-// ---- 화각·기울기 ----
-async function detectFov() { let m = ''; try { if (navigator.userAgentData?.getHighEntropyValues) m = (await navigator.userAgentData.getHighEntropyValues(['model'])).model || ''; } catch (e) {} const hit = FOV_TABLE.find(([re]) => re.test(m + ' ' + navigator.userAgent)); autoFov = hit ? hit[1] : 67.0; }
-function fovDeg() { let f = $('fovMode').value === 'manual' ? +$('fovManual').value : autoFov; const z = track?.getSettings?.().zoom || 1; if (z > 1) f = 2 * Math.atan(Math.tan(f * Math.PI / 360) / z) * 180 / Math.PI; return f; }
-function onOrient(e) { if (e.beta == null || e.gamma == null) return; const b = e.beta * Math.PI / 180, g = e.gamma * Math.PI / 180; const u = [-Math.cos(b) * Math.sin(g), Math.sin(b), Math.cos(b) * Math.cos(g)]; up = up ? up.map((v, i) => v * 0.85 + u[i] * 0.15) : u; const n = Math.hypot(...up); up = up.map(v => v / n); sensorOK = true; }
-function onMotion(e) { if (sensorOK) return; const a = e.accelerationIncludingGravity; if (!a || a.x == null) return; const u = [a.x, a.y, a.z], n = Math.hypot(...u); if (n < 5) return; up = up ? up.map((v, i) => v * 0.9 + u[i] / n * 0.1) : u.map(v => v / n); }
-async function startSensors() { try { if (typeof DeviceOrientationEvent !== 'undefined' && DeviceOrientationEvent.requestPermission) await DeviceOrientationEvent.requestPermission(); } catch (e) {} addEventListener('deviceorientation', onOrient); addEventListener('devicemotion', onMotion); }
-function camAxes() { const a = ((screen.orientation?.angle ?? window.orientation ?? 0) * Math.PI) / 180; return { R: [Math.cos(a), -Math.sin(a), 0], D: [-Math.sin(a), -Math.cos(a), 0], C: [0, 0, -1] }; }
-// ---- 화면 배치: 영상이 실제로 보이는 사각형에 맞춤 ----
-let rect = { x: 0, y: 0, w: 1, h: 1 };
-function layout() {
-  const vw = video.videoWidth || 16, vh = video.videoHeight || 9, W = innerWidth, H = innerHeight, k = Math.min(W / vw, H / vh);
-  rect = { w: vw * k, h: vh * k, x: (W - vw * k) / 2, y: (H - vh * k) / 2 };
-  Object.assign(ov.style, { left: rect.x + 'px', top: rect.y + 'px', width: rect.w + 'px', height: rect.h + 'px' }); ov.width = rect.w * Math.min(2, devicePixelRatio || 1); ov.height = rect.h * Math.min(2, devicePixelRatio || 1);
-  if (view3 === 'overlay') Object.assign(gl.style, { left: rect.x + 'px', top: rect.y + 'px', width: rect.w + 'px', height: rect.h + 'px', right: '', bottom: '' });
-  else Object.assign(gl.style, { left: '', top: '', width: '', height: '', right: '', bottom: '' });
-}
-addEventListener('resize', layout);
-// ---- 카메라 위 그림: 상자·경고선만 (글자 없음) ----
-function drawOverlay(res) {
-  octx.clearRect(0, 0, ov.width, ov.height); if (!res || !$('boxes').checked || view3 === 'big') return;
-  const sx = ov.width / res.G.vw, sy = ov.height / res.G.vh, lw = Math.max(2, ov.width / 300);
-  if (res.warnD > 0.5) { const a = res.G.proj(res.myL, 0, res.warnD), b = res.G.proj(res.myR, 0, res.warnD); if (a && b) { octx.strokeStyle = res.warn != null ? '#ff3030' : '#ffd400'; octx.lineWidth = lw * 2; octx.beginPath(); octx.moveTo(a[0] * sx, a[1] * sy); octx.lineTo(b[0] * sx, b[1] * sy); octx.stroke(); } }
-  for (const o of res.objs) { const [u0, v0, u1, v1] = o.box; octx.strokeStyle = ['#c8c8c8', '#ffd400', '#ff3030'][o.st]; octx.lineWidth = lw; octx.strokeRect(u0 * sx, v0 * sy, (u1 - u0) * sx, (v1 - v0) * sy); }
-}
-// ---- 메인 루프 ----
-const engine = new FwEngine(); let view = null, last = 0, res = null;
-window.__fw2 = { engine, setUp: u => { up = u; sensorOK = true; }, get res() { return res; } };
-function loop(now) {
-  const vw = video.videoWidth, vh = video.videoHeight;
-  if (vw && vh && up) {
-    const dt = last ? Math.min(0.2, (now - last) / 1000) : 0.033; last = now;
-    const f = (Math.max(vw, vh) / 2) / Math.tan(fovDeg() * Math.PI / 360), ax = camAxes();
-    const kmh = mySpeed(), sec = +$('sec').value;
-    res = engine.analyze(video, { vw, vh, f, h: +$('camH').value, up, R: ax.R, D: ax.D, C: ax.C }, { mode, vMe: kmh / 3.6, dt, sec, sens: +$('sens').value });
-    if (res) {
-      drawOverlay(res);
-      if (view3 !== 'off') view.render(res, view3, { mode });
-      if (res.warn != null) {                                                    // 경보음만: 가까울수록 빠르고 높게
-        const danger = Math.max(0, Math.min(1, 1 - res.warn / res.warnD)), interval = 140 + 700 * (1 - danger);
-        if (now - lastBeep > interval) { beep(danger > 0.5 ? 2000 : 1400, 120); lastBeep = now; }
-        vibrate(danger > 0.5 ? 300 : 150);
+
+  <script>
+    const video = document.getElementById('video');
+    const canvas = document.getElementById('canvas');
+    const ctx = canvas.getContext('2d');
+    const modeLabel = document.getElementById('modeLabel');
+    const fpsLabel = document.getElementById('fpsLabel');
+    const tiltLabel = document.getElementById('tiltLabel');
+    const alertBanner = document.getElementById('alertBanner');
+
+    const btnStart = document.getElementById('btnStart');
+    const btnWalk = document.getElementById('btnWalk');
+    const btnDrive = document.getElementById('btnDrive');
+    const btnTts = document.getElementById('btnTts');
+    const btnSensor = document.getElementById('btnSensor');
+
+    let model = null;
+    let stream = null;
+    let running = false;
+    let mode = 'walk'; // 'walk' | 'drive'
+    let ttsEnabled = false;
+    let lastSpeakTime = 0;
+    let lastFrameTime = 0;
+
+    // 모드별 관심 대상(COCO-SSD 클래스명) 및 경고 기준
+    const CONFIG = {
+      walk: {
+        name: '도보',
+        // 보행 시 주의해야 할 객체들
+        targets: new Set([
+          'person', 'bicycle', 'car', 'motorcycle', 'bus', 'truck',
+          'fire hydrant', 'bench', 'chair', 'dog', 'cat', 'backpack',
+          'suitcase', 'potted plant', 'stop sign'
+        ]),
+        roiX: [0.18, 0.82],   // 전방 중앙 보행 통로 폭 비율
+        warnBottom: 0.62,     // 주의선 (화면 상단 기준 비율)
+        dangerBottom: 0.78,   // 위험선
+        refDistScale: 1.4     // 근사 거리 환산 계수
+      },
+      drive: {
+        name: '차량',
+        targets: new Set([
+          'person', 'bicycle', 'car', 'motorcycle', 'bus', 'truck',
+          'traffic light', 'stop sign'
+        ]),
+        roiX: [0.22, 0.78],   // 전방 차로 폭 비율
+        warnBottom: 0.55,
+        dangerBottom: 0.72,
+        refDistScale: 4.5
       }
-      if ($('set').classList.contains('open')) $('diag').textContent = `분석 ${engine.SW}칸 · ${engine.msAvg.toFixed(0)} ms · 카메라 ${vw}×${vh} · 속도 ${kmh.toFixed(0)} km/h · 기울기 센서 ${sensorOK ? '작동' : '대기'}`;
+    };
+
+    const LABEL_KO = {
+      person: '사람', bicycle: '자전거', car: '승용차', motorcycle: '오토바이',
+      bus: '버스', truck: '트럭', 'fire hydrant': '소화전/기둥', bench: '벤치',
+      chair: '의자', dog: '개', cat: '고양이', backpack: '가방',
+      suitcase: '캐리어', 'potted plant': '화분', 'stop sign': '정지표지판',
+      'traffic light': '신호등'
+    };
+
+    function speak(text) {
+      if (!ttsEnabled || !('speechSynthesis' in window)) return;
+      const now = Date.now();
+      if (now - lastSpeakTime < 3000) return; // 3초 쿨다운
+      lastSpeakTime = now;
+      const utter = new SpeechSynthesisUtterance(text);
+      utter.lang = 'ko-KR';
+      utter.rate = 1.15;
+      window.speechSynthesis.cancel();
+      window.speechSynthesis.speak(utter);
     }
-  }
-  requestAnimationFrame(loop);
-}
-async function keepAwake() { try { await navigator.wakeLock.request('screen'); } catch (e) {} }
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') keepAwake(); });
-$('start').onclick = async () => {
-  $('start').disabled = true; $('start').textContent = '준비 중…';
-  try {
-    audioCtx = new (window.AudioContext || window.webkitAudioContext)(); beep(900, 80);
-    await startSensors();
-    const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 } }, audio: false });
-    track = stream.getVideoTracks()[0];
-    try { await track.applyConstraints({ advanced: [{ zoom: 1 }] }); } catch (e) {}
-    video.srcObject = stream; await video.play();
-    await detectFov(); startGPS(); keepAwake();
-    view = new View3D(gl); $('start').style.display = 'none'; $('msg').textContent = ''; setUI();
-    requestAnimationFrame(loop);
-  } catch (e) {
-    $('msg').textContent = '시작 실패: ' + e.message + ' — https 주소에서 열었는지, 카메라 권한을 허용했는지 확인하세요.';
-    $('start').disabled = false; $('start').textContent = '▶ 다시 시도';
-  }
-};
-video.addEventListener('loadedmetadata', layout);
-setUI();
-if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
-</script>
+
+    function setMode(newMode) {
+      mode = newMode;
+      modeLabel.textContent = `모드: ${CONFIG[mode].name}`;
+      btnWalk.classList.toggle('active', mode === 'walk');
+      btnDrive.classList.toggle('active', mode === 'drive');
+    }
+
+    btnWalk.addEventListener('click', () => setMode('walk'));
+    btnDrive.addEventListener('click', () => setMode('drive'));
+
+    btnTts.addEventListener('click', () => {
+      ttsEnabled = !ttsEnabled;
+      btnTts.textContent = ttsEnabled ? '음성 알림: 켬' : '음성 알림: 끔';
+      btnTts.classList.toggle('tts-on', ttsEnabled);
+      if (ttsEnabled) speak('음성 경고를 시작합니다.');
+    });
+
+    btnSensor.addEventListener('click', async () => {
+      if (typeof DeviceOrientationEvent !== 'undefined' &&
+          typeof DeviceOrientationEvent.requestPermission === 'function') {
+        try {
+          const perm = await DeviceOrientationEvent.requestPermission();
+          if (perm !== 'granted') return alert('센서 권한이 거부되었습니다.');
+        } catch (e) {
+          return alert('센서 연결 실패: ' + e.message);
+        }
+      }
+      window.addEventListener('deviceorientation', (e) => {
+        if (e.beta !== null) {
+          const tilt = (e.beta - 90).toFixed(1); // 수직 거치 기준 0°
+          tiltLabel.textContent = `기울기: ${tilt}°`;
+        }
+      });
+      btnSensor.textContent = '센서 연결됨';
+      btnSensor.classList.add('active');
+    });
+
+    async function startCamera() {
+      fpsLabel.textContent = '모델 불러오는 중...';
+      if (!model) {
+        model = await cocoSsd.load({ base: 'lite_mobilenet_v2' }); // A17용 경량 모델
+      }
+      stream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: { ideal: 'environment' },
+          width: { ideal: 640 },
+          height: { ideal: 480 }
+        },
+        audio: false
+      });
+      video.srcObject = stream;
+      await video.play();
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+      running = true;
+      btnStart.textContent = '중지';
+      btnStart.className = 'stop';
+      requestAnimationFrame(detectLoop);
+    }
+
+    function stopCamera() {
+      running = false;
+      if (stream) {
+        stream.getTracks().forEach(t => t.stop());
+        stream = null;
+      }
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      alertBanner.style.display = 'none';
+      fpsLabel.textContent = '중지됨';
+      btnStart.textContent = '카메라 시작';
+      btnStart.className = 'start';
+    }
+
+    btnStart.addEventListener('click', () => {
+      if (running) stopCamera();
+      else startCamera().catch(err => alert('카메라 실행 오류: ' + err.message));
+    });
+
+    function estimateDistance(bottomRatio, refScale) {
+      // 화면 하단(1.0)에 가까울수록 근접으로 보는 단순 근사식 (실측값 아님)
+      const norm = Math.max(0.15, 1.05 - bottomRatio);
+      return (norm * refScale * 10).toFixed(1);
+    }
+
+    function drawGuideLines(w, h, cfg) {
+      const x1 = w * cfg.roiX[0];
+      const x2 = w * cfg.roiX[1];
+      const yWarn = h * cfg.warnBottom;
+      const yDanger = h * cfg.dangerBottom;
+
+      // 관심 영역(ROI) 사다리꼴 가이드
+      ctx.save();
+      ctx.lineWidth = 2;
+      ctx.setLineDash([8, 6]);
+
+      ctx.strokeStyle = 'rgba(250, 204, 21, 0.8)';
+      ctx.beginPath();
+      ctx.moveTo(x1, yWarn);
+      ctx.lineTo(x2, yWarn);
+      ctx.stroke();
+
+      ctx.strokeStyle = 'rgba(239, 68, 68, 0.9)';
+      ctx.beginPath();
+      ctx.moveTo(x1 - w * 0.08, yDanger);
+      ctx.lineTo(x2 + w * 0.08, yDanger);
+      ctx.stroke();
+
+      ctx.setLineDash([]);
+      ctx.fillStyle = 'rgba(255,255,255,0.75)';
+      ctx.font = 'bold 12px sans-serif';
+      ctx.fillText('주의선', x1 + 6, yWarn - 6);
+      ctx.fillText('위험선', x1 - w * 0.08 + 6, yDanger - 6);
+      ctx.restore();
+    }
+
+    async function detectLoop(timestamp) {
+      if (!running) return;
+
+      // A17 발열/끊김 방지: 최소 120ms 간격(약 8 FPS) 추론
+      if (timestamp - lastFrameTime >= 120) {
+        const dt = timestamp - lastFrameTime;
+        lastFrameTime = timestamp;
+        const fps = dt > 0 ? Math.round(1000 / dt) : 0;
+        fpsLabel.textContent = `${fps} FPS`;
+
+        const w = canvas.width;
+        const h = canvas.height;
+        const cfg = CONFIG[mode];
+
+        ctx.clearRect(0, 0, w, h);
+        drawGuideLines(w, h, cfg);
+
+        const predictions = await model.detect(video, 8, 0.45);
+        let highestRisk = 'none'; // 'none' | 'warning' | 'danger'
+        let riskLabel = '';
+
+        for (const p of predictions) {
+          if (!cfg.targets.has(p.class)) continue;
+          const [x, y, bw, bh] = p.bbox;
+          const cxRatio = (x + bw / 2) / w;
+          const bottomRatio = (y + bh) / h;
+          const inRoi = cxRatio >= cfg.roiX[0] && cxRatio <= cfg.roiX[1];
+
+          let color = '#22c55e';
+          let risk = 'safe';
+          if (inRoi && bottomRatio >= cfg.dangerBottom) {
+            color = '#ef4444';
+            risk = 'danger';
+          } else if (inRoi && bottomRatio >= cfg.warnBottom) {
+            color = '#f59e0b';
+            risk = 'warning';
+          }
+
+          if (risk === 'danger') {
+            highestRisk = 'danger';
+            riskLabel = LABEL_KO[p.class] || p.class;
+          } else if (risk === 'warning' && highestRisk !== 'danger') {
+            highestRisk = 'warning';
+            riskLabel = LABEL_KO[p.class] || p.class;
+          }
+
+          const approxM = estimateDistance(bottomRatio, cfg.refDistScale);
+          const name = LABEL_KO[p.class] || p.class;
+
+          ctx.strokeStyle = color;
+          ctx.lineWidth = risk === 'danger' ? 4 : 2.5;
+          ctx.strokeRect(x, y, bw, bh);
+
+          ctx.fillStyle = color;
+          const tag = `${name} ~${approxM}m`;
+          ctx.font = 'bold 14px sans-serif';
+          const tw = ctx.measureText(tag).width + 10;
+          ctx.fillRect(x, Math.max(0, y - 22), tw, 22);
+          ctx.fillStyle = '#fff';
+          ctx.fillText(tag, x + 5, Math.max(15, y - 6));
+        }
+
+        if (highestRisk === 'danger') {
+          alertBanner.textContent = `위험: 전방 ${riskLabel} 접근`;
+          alertBanner.className = 'alert-danger';
+          alertBanner.style.display = 'block';
+          speak(`위험, 전방 ${riskLabel}`);
+        } else if (highestRisk === 'warning') {
+          alertBanner.textContent = `주의: 전방 ${riskLabel}`;
+          alertBanner.className = 'alert-warning';
+          alertBanner.style.display = 'block';
+          speak(`주의, 전방 ${riskLabel}`);
+        } else {
+          alertBanner.style.display = 'none';
+        }
+      }
+
+      requestAnimationFrame(detectLoop);
+    }
+  </script>
 </body>
 </html>
